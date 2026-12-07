@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.tgz
+.raytace/
+.DS_Store
+*.tsbuildinfo
+python/dist/
+python/.cache/
+__pycache__/
+*.pyc
