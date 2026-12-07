@@ -16,9 +16,9 @@ const RESULT = (output) => ({ type: 'function_call_output', call_id: 'call_1', o
 const HEADER = (code, seconds) => `Wall time: ${seconds} seconds\nProcess exited with code ${code}\nOutput:\n1 passing`;
 
 let clock = 0;
-const exchange = (id, input, output, { at = (clock += 1000), session = SESSION, status = 200 } = {}) => ({
+const exchange = (id, input, output, { at = (clock += 1000), session = SESSION, status = 200, route = '/v1/responses' } = {}) => ({
   event_type: 'model.exchange', span_id: id, trace_id: 'header-trace', session_id: session, session_started_at: new Date(0).toISOString(),
-  provider: 'openrouter', route: '/v1/responses', method: 'POST',
+  provider: 'openrouter', route, method: 'POST',
   timestamp: new Date(1_790_000_000_000 + at).toISOString(), completed_at: new Date(1_790_000_000_000 + at + 400).toISOString(),
   metrics: { cost: 0.001 },
   request: { headers: { 'content-type': 'application/json' }, bytes: 10, sha256: 'req', payload: { model: 'qwen', stream: true, tools: TOOLS, input } },
@@ -58,6 +58,24 @@ test('looking up a turn by one of its exchange IDs returns the complete turn', (
   assert.deepEqual(store.turnExchanges(turnId).map((row) => row.span_id), ['e1', 'e2']);
   assert.deepEqual(store.turnExchanges('e2').map((row) => row.span_id), ['e1', 'e2']);
   assert.deepEqual(store.turnExchanges('missing'), []);
+}));
+
+test('captures on routes with query strings stay in turns, traces and the lab', () => withStore((store) => {
+  store.recordExchange(exchange('e1', [ENV, PROMPT], [CALL], { route: '/v1/responses?beta=true' }));
+  store.recordExchange(exchange('e2', [ENV, PROMPT, CALL, RESULT(HEADER(0, 0.3))], [], { route: '/v1/chat/completions?stream=true' }));
+  const turnId = one(store, "SELECT turn_id FROM agent_exchanges WHERE id = 'e1'").turn_id;
+  assert.ok(turnId, 'the query-string capture still opens a turn');
+  assert.deepEqual(store.turnExchanges(turnId).map((row) => row.span_id), ['e1', 'e2'], 'both query-string routes belong to the trace');
+  assert.deepEqual(store.exchangeRows({}).map((row) => row.span_id), ['e1', 'e2'], 'the dashboard listing keeps them');
+  assert.equal(store.findExchange('e1').route, '/v1/responses?beta=true', 'the raw route is preserved');
+}));
+
+test('sub-routes with query strings are still not model exchanges', () => withStore((store) => {
+  store.recordExchange(exchange('tok', [ENV, PROMPT], [CALL], { route: '/v1/messages/count_tokens?beta=true' }));
+  const turnId = one(store, "SELECT turn_id FROM agent_exchanges WHERE id = 'tok'").turn_id;
+  assert.ok(turnId, 'the capture itself is recorded');
+  assert.deepEqual(store.turnExchanges(turnId), [], 'count_tokens is not a model exchange');
+  assert.deepEqual(store.exchangeRows({}), [], 'and never reaches the dashboard listing');
 }));
 
 test('tool call contexts and Jev assessments round-trip through the store', () => withStore((store) => {

@@ -61,6 +61,13 @@ test('reject unsupported/stateful/hosted tool snapshots and invalid trial budget
   assert.throws(() => createExperiment(entry(), config({evidence_id:'wrong:0'})), /exact request/);
 });
 
+test('a query string or fragment on the route does not make a capture ineligible', () => {
+  assert.equal(replayEligibility({...entry(), route: '/v1/responses?api-version=2024-10-01'}), null);
+  assert.equal(replayEligibility({...entry(), route: '/v1/responses#anchor'}), null);
+  assert.match(replayEligibility({...entry(), route: '/v1/responses/compact?x=1'}), /Responses/, 'sub-routes stay out');
+  assert.match(replayEligibility({...entry(), route: '/v1/messages?beta=true'}), /Responses/, 'other endpoints stay out');
+});
+
 test('repeated trials invoke both arms and never use the recorded response as a trial', async () => {
   const source = entry(); const original = structuredClone(source.payload); const job = createExperiment(source, config());
   let count = 0;

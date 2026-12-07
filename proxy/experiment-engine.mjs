@@ -65,7 +65,10 @@ export function evidenceFor(payload, exchangeId) {
 }
 
 export function replayEligibility(entry) {
-  if (!['openai', 'openrouter'].includes(entry.provider) || !entry.route?.endsWith('/responses')) return 'Trials currently support OpenAI and OpenRouter Responses captures only.';
+  // The stored route keeps its query string (`/v1/responses?api-version=...`);
+  // eligibility follows the path alone, never the query or fragment.
+  const route = entry.route?.split(/[?#]/)[0] ?? '';
+  if (!['openai', 'openrouter'].includes(entry.provider) || !route.endsWith('/responses')) return 'Trials currently support OpenAI and OpenRouter Responses captures only.';
   if (!Array.isArray(entry.payload?.input)) return 'A full array of captured input items is required.';
   if (entry.payload.previous_response_id || entry.payload.conversation) return 'This request depends on server-side conversation state; a standalone snapshot is required.';
   if (!Array.isArray(entry.response?.output) || entry.response.status !== 'completed') return 'A completed captured response is required.';
