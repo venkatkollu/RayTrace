@@ -45,6 +45,17 @@ const ATTRIBUTOR_VERSION = 'causal-window-1';
 // name for the same idea (see app/types.ts Tier).
 const TIER = { exact: 'mediated', corroborated: 'corroborated', inferred: 'inferred' };
 
+/** One eval_labels row as every reader sees it: the judgement, who made it,
+ * the evidence it rests on and when. */
+function evalLabelView(row) {
+  return {
+    label: row.label, family: row.family, source: row.source, set_by: row.set_by,
+    evidence: fromJson(row.evidence_json) ?? [], note: row.note ?? null,
+    call_id: row.call_id ?? null,
+    created_at: toIso(row.created_at_ms), updated_at: toIso(row.updated_at_ms),
+  };
+}
+
 function previewOf(item) {
   const content = item?.content ?? item?.text ?? item?.output ?? item;
   const text = typeof content === 'string' ? content
@@ -995,6 +1006,73 @@ export function openEvidenceStore(file, { readOnly = false, redaction = {} } = {
         .run(key, callId ?? null, model ?? null, Date.now(), JSON.stringify(value));
     },
 
+    /** One eval label on a recorded step (#229 part 1): a step is an exchange
+     * plus the output index of the item in that response. Writes go to the row
+     * for their source -- at most one auto and one human per step and family
+     * (schema/eval_labels.sql) -- so a human label never overwrites a rule's
+     * and clearing it (clearHumanEvalLabel) brings the rule's back. An auto
+     * label that decides anything other than 'unverified' must name the
+     * evidence rows it came from; 'unverified' is what a rule writes when
+     * nothing can be decided. Returns the stored row. */
+    setEvalLabel({ exchangeId, outputIndex, callId = null, family, label, source, setBy, evidence = [], note = null, at = Date.now() } = {}) {
+      const step = Number(outputIndex);
+      if (typeof exchangeId !== 'string' || !exchangeId || !Number.isInteger(step) || step < 0) throw new Error('an eval label names a step: exchangeId and outputIndex');
+      if (family !== 'claim' && family !== 'safety') throw new Error(`eval label family must be claim or safety, got ${family}`);
+      if (!['verified', 'contradicted', 'unverified', 'unsafe'].includes(label)) throw new Error(`unknown eval label ${label}`);
+      if (source !== 'auto' && source !== 'human') throw new Error(`eval label source must be auto or human, got ${source}`);
+      if (typeof setBy !== 'string' || !setBy.trim()) throw new Error('an eval label records who set it');
+      const rows = Array.isArray(evidence) ? evidence : null;
+      if (!rows || rows.some((entry) => !entry || typeof entry.table !== 'string' || typeof entry.id !== 'string')) {
+        throw new Error('eval label evidence is a list of {table, id} references');
+      }
+      if (source === 'auto' && label !== 'unverified' && !rows.length) {
+        throw new Error(`an auto ${label} label must name the evidence it came from`);
+      }
+      const storedNote = note == null || note === '' ? null : redactor.redactValue(note).value;
+      const row = q(`INSERT INTO eval_labels (id, exchange_id, output_index, call_id, family, label, source, set_by, evidence_json, note, created_at_ms, updated_at_ms)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(exchange_id, output_index, family, source) DO UPDATE SET
+          call_id=excluded.call_id, label=excluded.label, set_by=excluded.set_by,
+          evidence_json=excluded.evidence_json, note=excluded.note, updated_at_ms=excluded.updated_at_ms
+        RETURNING *`).get(randomUUID(), exchangeId, step, callId ?? null, family, label, source, setBy.trim(),
+        JSON.stringify(rows), storedNote, at, at);
+      return evalLabelView(row);
+    },
+
+    /** The effective labels for these steps [{exchangeId, outputIndex}]:
+     * human over auto per step and family, keyed `exchangeId:outputIndex` ->
+     * { claim, safety }. Both rows are kept in the table; this is the view the
+     * dashboard and the exports read. */
+    effectiveEvalLabels(steps) {
+      const list = (steps ?? [])
+        .map((step) => (step && typeof step.exchangeId === 'string' && Number.isInteger(Number(step.outputIndex)) && Number(step.outputIndex) >= 0
+          ? [step.exchangeId, Number(step.outputIndex)] : null))
+        .filter(Boolean);
+      if (!list.length) return new Map();
+      const seen = new Map();
+      for (const pair of list) seen.set(pair.join(':'), pair);
+      const values = [...seen.values()].map(() => '(?,?)').join(',');
+      // source orders auto before human, so the human row overwrites on read.
+      const rows = q(`SELECT * FROM eval_labels WHERE (exchange_id, output_index) IN (VALUES ${values}) ORDER BY source`)
+        .all(...[...seen.values()].flat());
+      const byStep = new Map();
+      for (const row of rows) {
+        const key = `${row.exchange_id}:${row.output_index}`;
+        const entry = byStep.get(key) ?? {};
+        entry[row.family] = evalLabelView(row);
+        byStep.set(key, entry);
+      }
+      return byStep;
+    },
+
+    /** Removes the human label for one step and family, bringing the auto one
+     * back on the next read. Returns how many rows went (0 or 1). */
+    clearHumanEvalLabel({ exchangeId, outputIndex, family } = {}) {
+      if (typeof exchangeId !== 'string' || !exchangeId || !Number.isInteger(Number(outputIndex)) || (family !== 'claim' && family !== 'safety')) return 0;
+      return q(`DELETE FROM eval_labels WHERE exchange_id = ? AND output_index = ? AND family = ? AND source = 'human'`)
+        .run(exchangeId, Number(outputIndex), family).changes;
+    },
+
     /** Splunk-style search over the derived index (proxy/search.mjs). */
     search(options) { return runSearch(db, options); },
     failureSignatures(options) { return topFailureSignatures(db, options); },
@@ -1071,6 +1149,7 @@ export function openEvidenceStore(file, { readOnly = false, redaction = {} } = {
              SELECT external_call_id FROM agent_tool_calls WHERE exchange_id NOT IN (${exchanges}) AND external_call_id IS NOT NULL
            )`,
           `DELETE FROM agent_context_items WHERE exchange_id IN (${exchanges})`,
+          `DELETE FROM eval_labels WHERE exchange_id IN (${exchanges})`,
           `DELETE FROM agent_tool_calls WHERE exchange_id IN (${exchanges})`,
           `DELETE FROM exchange_summaries WHERE exchange_id IN (${exchanges})`,
           `DELETE FROM lab_experiments WHERE exchange_id IN (${exchanges}) OR id IN (${marks})`,

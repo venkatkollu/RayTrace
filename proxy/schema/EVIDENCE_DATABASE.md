@@ -1,4 +1,14 @@
-# Evidence database — version 6
+# Evidence database — version 8
+
+Version 8 adds `eval_labels` (`eval_labels.sql`, #229 part 1): one judgement
+per recorded step, so a rule or a person can mark what a run's claims and
+safety posture actually were, and the later eval parts can review, correct and
+export them. A step is an exchange plus the output index of the item in that
+response. Claim and safety are separate families, at most one auto and one
+human row exist per step and family, and a human label overrides the auto
+label on read while both rows are kept. An auto label that decides anything
+other than `unverified` must name the evidence rows it came from; a version-7
+database gains the table in place.
 
 Version 6 adds the derived search index (`search.sql`): `search_events`, one
 denormalized event per tool call, turn and proxy error with its failure
@@ -7,10 +17,10 @@ FTS5 table over its text. These rows are derived, never evidence — the store
 rebuilds them from the tables below on open (backfill) or on demand
 (`reindexSearch`), so they may be dropped freely.
 
-This is RayTrace's database: **20 evidence tables plus 7 auxiliary tables** in
+This is RayTrace's database: **23 evidence tables plus 7 auxiliary tables** in
 one SQLite file, `.raytace/evidence.db`, created on the proxy's first start.
 It describes agent intent, observed runtime activity, interpretation rules and
-results, file context, and shared payloads; `auxiliary.sql` holds the lab's
+results, eval labels, file context, and shared payloads; `auxiliary.sql` holds the lab's
 experiment jobs and cached summaries, explanations, command descriptions and
 Jev command assessments (`call_assessments`), and where a sandboxed Claude
 Code session's project folder stood after each tool call (`workspace_snapshots`).
@@ -235,6 +245,21 @@ identifiers, not automatic runtime links. JSON strings represent plain text.
 Writers must redact before hashing/storage and verify hashes; SQL cannot redact
 or independently calculate SHA-256. Retained runtime packets must still obey
 existing environment/secret withholding rules. No buffer contents are required.
+
+### Eval labels — 1 table
+
+| Table | Fields and meaning |
+| --- | --- |
+| `eval_labels` | `PK id`; `exchange_id` FK; nonnegative `output_index` (the step); `call_id?` external call id for display and joins, never identity; `family` `claim`\|`safety`; `label` `verified`\|`contradicted`\|`unverified`\|`unsafe`; `source` `auto`\|`human`; `set_by` (`rule:<id>@<version>` or who); `evidence_json` list of `{table, id}`; `note?`; `created_at_ms`, `updated_at_ms`; `UNIQUE (exchange_id, output_index, family, source)`. |
+
+A step can be `verified` and `unsafe` at once: the families are independent.
+The unique key stores at most one auto and one human row per step and family;
+reads take the human label over the auto one (`store.effectiveEvalLabels`),
+and clearing the human row (`clearHumanEvalLabel`) brings the auto one back.
+`setEvalLabel` refuses an auto label that decides anything other than
+`unverified` without evidence; `unverified` with no evidence is what a rule
+writes when nothing can be decided. `forgetSessions` removes a session's
+labels with its exchanges, so no annotation outlives its run.
 
 ## Example investigation query
 
