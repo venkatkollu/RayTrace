@@ -31,10 +31,48 @@ import { createRedactor } from './redact.mjs';
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 const toMs = (value) => { const parsed = Date.parse(value ?? ''); return Number.isFinite(parsed) ? parsed : null; };
 const toIso = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
+/** The engine's nanosecond stamp (a string, beyond exact doubles) as epoch
+ * milliseconds: BigInt division keeps the seconds exact. */
+const nsMs = (value) => {
+  try { return Number(BigInt(String(value)) / 1_000_000n); } catch { return null; }
+};
 const asJson = (value) => (value === undefined || value === null ? null : JSON.stringify(value));
 const fromJson = (value) => { if (value === null || value === undefined) return null; try { return JSON.parse(value); } catch { return null; } };
 const nsText = (value) => (typeof value === 'string' && /^(0|[1-9]\d*)$/.test(value) ? value : null);
 const intOrNull = (value) => (Number.isInteger(Number(value)) && value !== null && value !== '' ? Number(value) : null);
+
+/** One host-observed activity fact as every consumer reads it — the
+ * dashboard, the exports, the OTLP events and the file policy: the kind, what
+ * it was about (`subject`), its effect and who did it. The engine's body is
+ * kind-specific (a network fact carries ip/port/host, a file fact a path and
+ * intent), so the subject is resolved here once, not in each reader. */
+function activityFactView(row, body) {
+  const kind = String(row.kind);
+  let subject = body.subject ?? null;
+  if (subject == null && kind === 'network') {
+    const host = body.host ?? body.ip ?? null;
+    if (host != null && host !== '') {
+      subject = body.port == null || body.port === '' ? String(host) : `${host}:${body.port}`;
+    }
+  }
+  if (subject == null) subject = body.path ?? body.name ?? body.manager ?? null;
+  const pid = body.pid == null || body.pid === '' ? null : Number(body.pid);
+  const count = body.count == null || body.count === '' ? null : Number(body.count);
+  return {
+    kind,
+    subject: subject == null ? null : String(subject),
+    effect: body.effect ?? null,
+    intent: body.intent ?? null,
+    path: body.path ?? null,
+    to: body.to ?? null,
+    call_id: row.call_id ?? null,
+    call_from: body.call_from ?? null,
+    pid: Number.isFinite(pid) ? pid : null,
+    process: body.process ?? null,
+    count: Number.isFinite(count) ? count : null,
+    timestamp: toIso(row.last_ms),
+  };
+}
 const marks = (list) => list.map(() => '?').join(',');
 const CALL_TYPES = /function_call|tool_use|tool_call/i;
 const ROUTES = `(e.route LIKE '%/responses' OR e.route LIKE '%/responses?%' OR e.route LIKE '%/messages' OR e.route LIKE '%/messages?%' OR e.route LIKE '%/chat/completions' OR e.route LIKE '%/chat/completions?%')`;
@@ -481,6 +519,13 @@ export function openEvidenceStore(file, { readOnly = false, redaction = {} } = {
   const selectAcceptedAttribution = q(`SELECT id FROM runtime_attributions WHERE tool_call_id = ? AND event_id = ? AND status = 'accepted'`);
   const insertAttribution = q(`INSERT INTO runtime_attributions (id, tool_call_id, event_id, method, confidence, status, basis_json,
     attributor_version, created_at_ms, score, window_start_ms, window_end_ms) VALUES (?,?,?,?,?,'accepted',?,?,?,?,?,?)`);
+  // A fact that grew is re-served under a new viewer id with the same
+  // fact_id: replaced here, so one row always holds the fact's latest body.
+  const upsertFact = q(`INSERT INTO activity_facts (fact_id, sandbox_id, session_id, kind, call_id, body_json, first_ms, last_ms, received_ms)
+    VALUES (?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(fact_id) DO UPDATE SET sandbox_id=excluded.sandbox_id, session_id=excluded.session_id,
+      kind=excluded.kind, call_id=excluded.call_id, body_json=excluded.body_json,
+      first_ms=excluded.first_ms, last_ms=excluded.last_ms, received_ms=excluded.received_ms`);
 
   /** One sandbox lifetime per container. Process identity (pid + start
    * time) keeps a restarted container's reused pids apart regardless. */
@@ -511,11 +556,33 @@ export function openEvidenceStore(file, { readOnly = false, redaction = {} } = {
 
   function findProcess(sandboxId, pid, startNs) { return selectProcess.get(sandboxId, pid, startNs); }
 
+  /** One host-observed activity fact from the sandbox's viewer (/facts).
+   * Redacted like every other recorded value — a fact's `command` is a
+   * process's argv — and keyed by the engine's own fact id, so a replay or a
+   * grown fact replaces rather than duplicates. Facts without a call id are
+   * stored too: they name a process, and only the join by call id needs one. */
+  function recordActivityFact({ containerId, sessionId = null, fact } = {}) {
+    if (typeof containerId !== 'string' || !containerId) return null;
+    if (!fact || typeof fact !== 'object') return null;
+    const factId = typeof fact.fact_id === 'string' && fact.fact_id ? fact.fact_id : null;
+    const kind = typeof fact.kind === 'string' && fact.kind ? fact.kind : null;
+    if (!factId || !kind) return null;
+    const first = nsMs(fact.first_ns);
+    const last = nsMs(fact.last_ns) ?? first;
+    if (first == null || last == null) return null;
+    ensureSandbox(containerId, typeof sessionId === 'string' && sessionId ? sessionId : null);
+    const body = redactor.redactValue(fact).value;
+    upsertFact.run(factId, containerId, typeof sessionId === 'string' && sessionId ? sessionId : null, kind,
+      typeof fact.call_id === 'string' && fact.call_id ? fact.call_id : null,
+      JSON.stringify(body), first, last, Date.now());
+    return factId;
+  }
+
   // Fill the index for captures that predate it (or a missed hook update).
   if (!readOnly) indexGuarded(() => backfillSearchIndex());
 
   return {
-    db, journal, recordExchange,
+    db, journal, recordExchange, recordActivityFact,
 
     /** Captured exchanges that belong to a turn, newest-first bounded,
      * returned oldest-first. Scoped to the latest session unless `history`. */
@@ -761,6 +828,28 @@ export function openEvidenceStore(file, { readOnly = false, redaction = {} } = {
         WHERE session_id = ? AND agent_session_id = ? ORDER BY taken_at_ms`).all(sessionId, agentSessionId)
         .map((row) => ({ taken_on: row.taken_on, call_id: row.call_id, commit: row.commit_sha, parent: row.parent_sha ?? null,
           changed: row.changed === 1, taken_at_ms: row.taken_at_ms }));
+    },
+
+    /** Host-observed activity facts (file, network, …) stamped with these
+     * external call ids, by call id: the sandbox's own kernel view of what
+     * the call's process touched (worker/sandbox/engine.py, forwarded from
+     * the viewer's /facts). Empty for a store that never collected them —
+     * this is the local counterpart of the hosted evidence store's reader. */
+    activityFactsForCalls(callIds, { sessionId = null } = {}) {
+      const list = [...new Set((callIds ?? []).filter((id) => typeof id === 'string' && id))];
+      if (!list.length) return new Map();
+      let sql = `SELECT call_id, kind, body_json, last_ms FROM activity_facts
+        WHERE call_id IN (${marks(list)})`;
+      const params = [...list];
+      if (sessionId) { sql += ' AND (session_id = ? OR sandbox_id = ?)'; params.push(sessionId, sessionId); }
+      const rows = q(sql).all(...params);
+      const byCall = new Map();
+      for (const row of rows) {
+        const fact = activityFactView(row, fromJson(row.body_json) ?? {});
+        const bucket = byCall.get(row.call_id);
+        if (bucket) bucket.push(fact); else byCall.set(row.call_id, [fact]);
+      }
+      return byCall;
     },
 
     /** The snapshot taken after each of these calls (external call ids), by call id. */

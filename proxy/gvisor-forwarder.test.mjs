@@ -441,3 +441,60 @@ test('the hook announcing a file tool call is not a process of that call', () =>
   assert.equal(toExecutionEvent({ ...announce, executable: '/workspace/true' }).call_marker, 'toolu_1');
   assert.equal(toExecutionEvent({ ...announce, argv: ['true', 'something-else'] }).call_marker, 'toolu_1');
 });
+
+test('activity facts are pulled from the viewer /facts cursor and handed to recordFact', async () => {
+  const requested = [];
+  const recorded = [];
+  const fetchImpl = async (url) => {
+    requested.push(url);
+    if (url.endsWith('/api/projects')) return { ok: true, json: async () => [{ id: SESSION, container_id: CONTAINER }] };
+    if (url.includes('/facts?')) {
+      // A grown fact comes again under a new id with the same fact_id; the
+      // reader replaces it, so paging by id never skips one.
+      if (url.includes('after=0')) return { ok: true, json: async () => ({ facts: [
+        { fact_id: 'f1', id: 1, kind: 'network', call_id: 'c1' }, { fact_id: 'f2', id: 2, kind: 'file', call_id: 'c1' },
+      ], next_after: 2, latest: 3 }) };
+      if (url.includes('after=2')) return { ok: true, json: async () => ({ facts: [{ fact_id: 'f3', id: 3, kind: 'file', call_id: 'c2' }], next_after: null, latest: 3 }) };
+      return { ok: true, json: async () => ({ facts: [], next_after: null, latest: 3 }) };
+    }
+    if (url.includes('limit=1')) return { ok: true, json: async () => ({ events: [], next_before: null }) };
+    if (url.includes('/events?')) return { ok: true, json: async () => ({ events: [], next_before: null }) };
+    if (url.includes('/coverage?')) return { ok: false, status: 404 };
+    throw new Error('unexpected ' + url);
+  };
+  const forwarder = startGvisorForwarder({ ingest: async () => new Map(), finish: async () => true,
+    recordFact: (row) => { recorded.push(row); }, fetchImpl, log: () => {}, pollMs: 60_000, discoverMs: 60_000 });
+  try {
+    await forwarder.discover();
+    await forwarder.poll();
+    assert.deepEqual(recorded.map((row) => row.fact.fact_id), ['f1', 'f2', 'f3'], 'pages through /facts until caught up');
+    assert.ok(recorded.every((row) => row.containerId === CONTAINER && row.sessionId === SESSION));
+    assert.equal(forwarder.sandboxes.get(CONTAINER).tracker.factCursor, 3);
+    await forwarder.poll();
+    assert.equal(recorded.length, 3, 'the cursor keeps the next poll from re-reading');
+    assert.ok(requested.some((url) => url.includes('/facts?') && url.includes('after=3')));
+  } finally { forwarder.stop(); }
+});
+
+test('a viewer whose facts cannot be read is logged once and never stalls event forwarding', async () => {
+  const logs = [];
+  const finished = [];
+  const fetchImpl = async (url) => {
+    if (url.endsWith('/api/projects')) return { ok: true, json: async () => [{ id: SESSION, container_id: CONTAINER }] };
+    if (url.includes('/facts?')) return { ok: false, status: 503, json: async () => ({}) };
+    if (url.includes('limit=1')) return { ok: true, json: async () => ({ events: [], next_before: null }) };
+    if (url.includes('/events?')) return { ok: true, json: async () => ({ events: [exec(11, 5, 1, ['/bin/bash', '-lc', 'ls']), exit(12, 5, 0)], next_before: null }) };
+    if (url.includes('/coverage?')) return { ok: false, status: 404 };
+    throw new Error('unexpected ' + url);
+  };
+  const { ingest } = fakeIngest(['ls']);
+  const forwarder = startGvisorForwarder({ ingest, finish: async (row) => { finished.push(row); return true; },
+    recordFact: () => { throw new Error('must not be called without a page'); }, fetchImpl, log: (m) => logs.push(m), pollMs: 60_000, discoverMs: 60_000 });
+  try {
+    await forwarder.discover();
+    await forwarder.poll();
+    await forwarder.poll();
+    assert.equal(logs.filter((m) => m.includes('sandbox facts not readable')).length, 1, 'one notice, not one per poll');
+    assert.equal(finished.length, 1, 'events still forwarded');
+  } finally { forwarder.stop(); }
+});

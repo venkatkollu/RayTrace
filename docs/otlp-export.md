@@ -10,10 +10,11 @@ The output is an OTLP `ExportTraceServiceRequest`. Each trace contains a root
 span, model request spans and tool spans. Model spans include model, token and
 cost information when available. Tool spans include observed process and file
 confirmation events when RayTrace has that evidence. Snapshot file changes and
-available file, network and DNS activity facts are exported as events. The local
-store does not currently expose per-call network activity facts, so these events
-are only present where the evidence store supplies them. IDs are stable across
-exports. Prompt text, tool arguments and tool results are not included.
+available file, network and DNS activity facts are exported as events. Locally,
+the proxy collects the sandbox engine's per-call activity facts from the
+evidence viewer (`/facts`) into the evidence store, so local traces carry the
+same network and file events as hosted ones. IDs are stable across exports.
+Prompt text, tool arguments and tool results are not included.
 
 To send the same export to an OTLP/HTTP receiver, set the full traces endpoint:
 

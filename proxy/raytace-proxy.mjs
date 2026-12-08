@@ -1093,6 +1093,7 @@ server.listen(port, '127.0.0.1', () => {
 const gvisorForwarder = process.env.RAYTACE_GVISOR_FORWARDER === '0' ? null : startGvisorForwarder({
   listProjects: () => sandboxes.list(),
   recordCapture: row => db.recordCaptureEvent(row),
+  recordFact: row => db.recordActivityFact(row),
   loadCheckpoint: (container,source) => db.captureCheckpoint(container,source),
   saveProgress: row => db.saveCaptureProgress(row),
   onPoll: ({ sessionId, counts }) => { if (counts?.unattributed) return attributeLateProcesses(db, sessionId); },

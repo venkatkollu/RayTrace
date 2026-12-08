@@ -168,7 +168,7 @@ export function exitOutcome(event) {
  * Same-pid re-execs still collapse onto the first entry: bash exec()ing its
  * last command in place is one process doing one job, not a new one. */
 export class SandboxTracker {
-  constructor() { this.cursor = 0; this.live = new Map(); }
+  constructor() { this.cursor = 0; this.factCursor = 0; this.live = new Map(); }
 }
 
 /**
@@ -324,6 +324,10 @@ export function startGvisorForwarder({
   finishByProcess,
   lose,
   recordCapture,
+  // The engine's activity facts (file, network, …) for one sandbox, from the
+  // viewer's /facts. Optional: without it the forwarder only carries events,
+  // and local traces keep no host-observed activity facts.
+  recordFact = null,
   loadCheckpoint = async () => 0,
   saveProgress = async () => {},
   onPoll = null,
@@ -341,6 +345,7 @@ export function startGvisorForwarder({
   const sandboxes = new Map(); // container_id -> { sessionId, tracker }
   let managerDown = false;
   let viewerDown = false;
+  let factsDown = false;
   let clockDown = false;
   let clock = UNMEASURED_CLOCK;
   const clockSamples = []; // most recent last; bounded
@@ -352,6 +357,37 @@ export function startGvisorForwarder({
     const res = await fetchImpl(url, { headers, signal: AbortSignal.timeout(8000) });
     if (!res.ok) throw Object.assign(new Error(`${res.status} from ${url}`),{status:res.status});
     return res.json();
+  };
+
+  /** One sandbox's activity facts (worker/sandbox/engine.py) from the
+   * viewer's /facts, paged by row id. A fact that grew is re-served under a
+   * new id with the same fact_id, which recordFact replaces, so re-reading
+   * from 0 after a restart is idempotent. Best-effort like the rest: a viewer
+   * without /facts (or a database the engine has not created) is logged once
+   * and skipped, never fatal, never a wrong row. */
+  const pullFacts = async (containerId, sessionId, tracker) => {
+    if (typeof recordFact !== 'function') return;
+    try {
+      // `after` is exclusive (viewer.py: `id > ?`): next_after is the id of
+      // the last fact on the page, so it must be asked for as-is, not
+      // compared against the cursor it just set.
+      let after = tracker.factCursor;
+      for (;;) {
+        const page = await getJson(`${viewerBase}/facts?container=${containerId}&after=${after}&limit=500`, viewerHeaders());
+        if (factsDown) { factsDown = false; log('[raytace][gvisor] sandbox facts readable again'); }
+        const facts = Array.isArray(page?.facts) ? page.facts : [];
+        for (const fact of facts) await recordFact({ containerId, sessionId, fact });
+        if (facts.length) tracker.factCursor = Math.max(tracker.factCursor, Number(facts[facts.length - 1].id) || 0);
+        const next = page?.next_after == null ? null : Number(page.next_after);
+        if (next == null || !Number.isFinite(next) || next <= after) break;
+        after = next;
+      }
+    } catch (error) {
+      if (!factsDown) {
+        factsDown = true;
+        log(`[raytace][gvisor] sandbox facts not readable at ${viewerBase}/facts (${error.message}) -- activity facts skipped until it is`);
+      }
+    }
   };
 
   const discover = () => {
@@ -429,6 +465,9 @@ export function startGvisorForwarder({
   };
   const pollOnce = async () => {
     for (const [containerId, { sessionId, tracker }] of sandboxes) {
+      // Activity facts first: they ride their own /facts cursor, independent
+      // of the event stream's coverage and checkpoint below.
+      if (typeof recordFact === 'function') await pullFacts(containerId, sessionId, tracker);
       let coverage;
       try { coverage = await getJson(`${viewerBase}/coverage?container=${containerId}`, viewerHeaders()); }
       catch(error) {
